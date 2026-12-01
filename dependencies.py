@@ -188,6 +188,8 @@ ss('dependencies', 'dependency script dependencies',
 
 ss('autopilot', 'core autopilot or imu-only mode',
    [RTIMULIB2_dep(), py_dep('serial'), py_dep('numpy'), sys_dep('libpython3-dev'), sys_dep('swig')])
+# Sense HAT (C) also needs python3-smbus (import smbus) and I2C enabled.
+# Without that package the autopilot keeps using RTIMU.
 
 # dependencies not required but reduce cpu usage considerably
 ss('optimize', '(recommended) core autopilot operations',

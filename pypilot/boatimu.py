@@ -7,10 +7,11 @@
 # License as published by the Free Software Foundation; either
 # version 3 of the License, or (at your option) any later version.
 
-# Boat imu is built on top of RTIMU
+# Boat imu is built on top of an inertial driver.
 
-# it is an enhanced imu with special knowledge of boat dynamics
-# giving it the ability to auto-calibrate the inertial sensors
+# The Waveshare Sense HAT (C) (QMI8658C + AK09918C) is used when it
+# answers on I2C. Any other board falls through to RTIMU.
+# Boat dynamics on top of that driver auto-calibrate the inertial sensors.
 
 import math
 import multiprocessing
@@ -30,10 +31,14 @@ except ImportError:
     pass
 
 try:
+    import sense_hat
+except ImportError:
+    sense_hat = None
+
+try:
     import RTIMU
 except ImportError:
-    RTIMU = False
-    print(_('RTIMU library not detected, please install it'))
+    RTIMU = None
 
 class IMU:
     def __init__(self, server):
@@ -59,37 +64,51 @@ class IMU:
         self.error = self.client.register(StringValue('imu.error', ''))
         self.lastgyrobiastime = time.monotonic()
 
-        SETTINGS_FILE = "RTIMULib"
-        print(_('Using settings file') + ' ' + SETTINGS_FILE + '.ini')
-        s = RTIMU.Settings(SETTINGS_FILE)
-        s.FusionType = 1
-        s.CompassCalValid = False
+        self.sense = sense_hat.open_sense_hat() if sense_hat else None
+        if self.sense:
+            print(_('Using Sense HAT (C)'))
+            self.s = self.sense.settings
+            self._set_calibration_defaults(self.s)
+        elif not RTIMU:
+            print(_('RTIMU library not detected, please install it'))
+            self.s = None
+            self.rtimu = None
+            self.lastdata = False
+            self.rate = 10
+            return
+        else:
+            SETTINGS_FILE = "RTIMULib"
+            print(_('Using settings file') + ' ' + SETTINGS_FILE + '.ini')
+            self.s = RTIMU.Settings(SETTINGS_FILE)
+            self.s.FusionType = 1
+            self.s.MPU925xAccelFsr = 0 # +- 2g
+            self.s.MPU925xGyroFsr = 0 # +- 250 deg/s
+            # compass noise by rate 10=.043, 20=.033, 40=.024, 80=.017, 100=.015
+            rate = 100
+            self.s.MPU925xGyroAccelSampleRate = rate
+            self.s.MPU925xCompassSampleRate = rate
+            self.s.KalmanRk, self.s.KalmanQ = .002, .001
+            self._set_calibration_defaults(self.s)
 
-        s.CompassCalEllipsoidOffset = (0, 0, 0)
-        s.CompassCalEllipsoidValid = True
-        s.MPU925xAccelFsr = 0 # +- 2g
-        s.MPU925xGyroFsr = 0 # +- 250 deg/s
-        # compass noise by rate 10=.043, 20=.033, 40=.024, 80=.017, 100=.015
-        rate = 100
-        s.MPU925xGyroAccelSampleRate = rate
-        s.MPU925xCompassSampleRate = rate
-
-        s.AccelCalValid = True # will be updated later
-        s.AccelCalMin = (-1, -1, -1)
-        s.AccelCalMax = (1, 1, 1)
-
-        s.GyroBiasValid = False
-        s.GyroBias = (0, 0, 0)
-
-        s.KalmanRk, s.KalmanQ = .002, .001
-        self.s = s
         self.imu_detect_time = 0
         self.rtimu = None
         self.init()
         self.lastdata = False
         self.rate = 10
 
+    def _set_calibration_defaults(self, s):
+        s.CompassCalValid = False
+        s.CompassCalEllipsoidOffset = (0, 0, 0)
+        s.CompassCalEllipsoidValid = True
+        s.AccelCalValid = True # will be updated later
+        s.AccelCalMin = (-1, -1, -1)
+        s.AccelCalMax = (1, 1, 1)
+        s.GyroBiasValid = False
+        s.GyroBias = (0, 0, 0)
+
     def init(self):
+        if self.s is None:
+            return
         t0 = time.monotonic()
         self.s.IMUType = 0 # always autodetect imu
         # avoid detecting so often filling log file
@@ -97,7 +116,10 @@ class IMU:
             return
         self.imu_detect_time = t0
 
-        rtimu = RTIMU.RTIMU(self.s)
+        if self.sense:
+            rtimu = self.sense
+        else:
+            rtimu = RTIMU.RTIMU(self.s)
         if rtimu.IMUName() == 'Null IMU':
             if self.rtimu:
                 print(_('ERROR: No IMU Detected'), t0)
@@ -129,9 +151,6 @@ class IMU:
 
     def process(self, pipe):
         print('imu process', os.getpid())
-        if not RTIMU:
-            while True:
-                time.sleep(10) # do nothing
 
         cmd = 'sudo -n chrt -f -p 2 %d </dev/null >/dev/null 2>&1' % os.getpid()
         if os.system(cmd):
@@ -140,6 +159,9 @@ class IMU:
             print(_('made imu process realtime'))
 
         self.setup()
+        if self.s is None:
+            while True:
+                time.sleep(10) # no inertial driver available
         while True:
             t0 = time.monotonic()
             data = self.read()
@@ -169,7 +191,7 @@ class IMU:
 
     def read(self):
         t0 = time.monotonic()
-        if not self.s.IMUType:
+        if self.s is None or not self.s.IMUType:
             self.init()
             return False
         if not self.rtimu.IMURead():
