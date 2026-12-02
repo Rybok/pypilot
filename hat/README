@@ -1,4 +1,6 @@
-This directory contains scripts to implement an autopilot control interface using the gpio pins.There is by default an eeprom on i2c0 (pin 0 and 1).  The hat eeprom is programmed and can specify alternate hardware configuration.
+This directory contains scripts to implement an autopilot control interface using the gpio pins. There is by default an eeprom on i2c0 (pin 0 and 1).  The hat eeprom is programmed and can specify alternate hardware configuration.
+
+The IMU on this hat is read through RTIMU. A Waveshare Sense HAT (C) plugged into the same Pi is a different board: pypilot selects it automatically when it answers on I2C, and otherwise stays on RTIMU. See the repository README.
 
 The default hardware has bcm (pins):
 

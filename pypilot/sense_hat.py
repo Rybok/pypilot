@@ -16,7 +16,8 @@ reads the HAT's QMI8658C (accel + gyro, I2C 0x6B) and AK09918C (magnetometer,
 I2C 0x0C) and runs the same RTQF fusion RTIMU uses.
 
 The HAT's barometer (LPS22HB), humidity sensor (SHTC3), color sensor and
-ADC are not used. Steering does not read them.
+ADC are not used here. Steering does not read them. pypilot_sense_environment
+publishes the barometer and humidity sensor to Signal K.
 
 Requires I2C enabled and the python3-smbus package on the Pi.
 """

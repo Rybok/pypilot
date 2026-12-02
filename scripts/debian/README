@@ -10,6 +10,10 @@ git clone ...
 cd RTIMULib2/Linux/python
 sudo python setup.py install
 
+A Waveshare Sense HAT (C) is used instead of RTIMU when it answers on I2C.
+That needs python3-smbus and I2C enabled. Without that package, or when the
+HAT is absent, the autopilot keeps using RTIMU. See the repository README.
+
 If you are using orange pi:
 git clone  https://github.com/xpertsavenue/WiringOP-Zero
 cd WiringOP-Zero
