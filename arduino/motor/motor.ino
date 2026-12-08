@@ -16,7 +16,8 @@ adc pin0 is a resistor divider to measure voltage
 adc pin1 goes to .01/.05 ohm shunt to measure current
 adc pin2 goes to 100k resistor to 5v and 10k NTC thermistor to gnd ctrl temp
 adc pin3 goes to 100k resistor to 5v and 10k NTC thermistor to gnd motor temp
-adc pin4 rudder sense
+adc pin4 rudder sense (potentiometer). With RUDDER_FEEDBACK set to
+RUDDER_ENCODER, pin4 is quadrature channel A and pin A5 is channel B.
 unused analog pins should be grounded
 
 digital pins 4 and 5 determine the current sense as folows:
@@ -120,6 +121,30 @@ PWR+             VIN
 //#define DISABLE_TEMP_SENSE    // if no temp sensors avoid errors
 //#define DISABLE_VOLTAGE_SENSE // if no voltage sense
 //#define DISABLE_RUDDER_SENSE  // if no rudder sense
+
+// One build selects one rudder source. A4 cannot be the potentiometer
+// and encoder channel A at the same time. These are macros, not an enum,
+// so #if and switch both see the selected value.
+#define RUDDER_ANALOG 0
+#define RUDDER_ENCODER 1
+#ifndef RUDDER_FEEDBACK
+#define RUDDER_FEEDBACK RUDDER_ANALOG
+#endif
+
+// Counts across the full rudder travel, mapped onto the same 0-65472
+// raw range the potentiometer reports. Raise this if the reading
+// flattens before the rudder reaches the stop.
+#define ENCODER_COUNTS_FULL_TRAVEL 2000
+#define ENCODER_INVERT 0
+
+void rudder_feedback_init(void);
+void rudder_feedback_poll(void);
+void rudder_feedback_save(void);
+void rudder_feedback_after_wake(void);
+uint8_t rudder_feedback_ready(uint8_t bank, uint16_t min_count);
+uint16_t rudder_feedback_read(uint8_t bank);
+uint8_t rudder_feedback_lost(uint16_t value);
+uint8_t rudder_feedback_found(uint16_t value);
 
 
 // run at 4mhz instead of 16mhz to save power
@@ -487,6 +512,7 @@ void setup()
         TCCR0B = _BV(CS02) | _BV(CS00); // divide 1024
     }
     serial_data_timeout = 250;
+    rudder_feedback_init();
 }
 
 uint8_t in_bytes[3];
@@ -640,6 +666,9 @@ void update_command()
 
 void disengage()
 {
+    // The watchdog ISR also calls disengage. EEPROM writes block for
+    // milliseconds, so only save the encoder count from the main loop.
+    uint8_t in_main = SREG & _BV(7);
     stop();
     if(flags | ENGAGED) {
         flags &= ~ENGAGED;
@@ -649,6 +678,8 @@ void disengage()
     TCCR2B = 0;
     clutch_start_time = 0;
     digitalWrite(clutch_pin, LOW); // clutch
+    if(in_main)
+        rudder_feedback_save();
 }
 
 void detach()
@@ -750,10 +781,18 @@ void engage()
     clutch_start_time = 20;
     TCCR2A = 0;
 
+#if RUDDER_FEEDBACK == RUDDER_ENCODER
+    // A5 is encoder channel B, so the clutch-PWM strap cannot be read.
+    if(ratiometric_mode)
+        TCCR2B = _BV(CS20); // divide 1 and pwm ~16khz
+    else
+        TCCR2B = _BV(CS21); // divide 8 and 2khz or fast pwm 4khz
+#else
     if(!digitalRead(clutch_sense_pwm_pin) && ratiometric_mode)
         TCCR2B = _BV(CS20); // divide 1 and pwm ~16khz;
     else
         TCCR2B = _BV(CS21); // divide 8 and 2khz or fast pwm 4khz if not ratiometric
+#endif
     digitalWrite(led_pin, HIGH); // status LED
     flags |= ENGAGED;
 }
@@ -814,6 +853,10 @@ void adc_isr()
         adc_counter+=2;
 #endif
 #ifdef DISABLE_RUDDER_SENSE
+    if(adc_counter == RUDDER)
+        adc_counter=0;
+#endif
+#if RUDDER_FEEDBACK == RUDDER_ENCODER
     if(adc_counter == RUDDER)
         adc_counter=0;
 #endif
@@ -970,6 +1013,241 @@ uint16_t TakeRudder(uint8_t p)
 {
     // 16 bit value for rudder
     return TakeADC(RUDDER, p) * 4;
+}
+
+// Rudder position comes from one backend selected by RUDDER_FEEDBACK.
+// The loop, the travel limits, and the RUDDER_SENSE packet call only
+// the rudder_feedback_* functions.
+
+static uint16_t rudder_analog_read(uint8_t bank)
+{
+    return TakeRudder(bank);
+}
+
+#if RUDDER_FEEDBACK == RUDDER_ENCODER
+
+#define ENCODER_EEPROM_ADDR 64
+#define ENCODER_EEPROM_MAGIC 0xE4C0
+
+static volatile int32_t encoder_count;
+static volatile uint8_t encoder_state;
+static int32_t encoder_saved_count;
+static uint8_t encoder_save_ticks;
+
+// prev in bits 3:2, current in bits 1:0. Bit 0 is channel A (A4).
+static const int8_t encoder_steps[16] = {
+     0, +1, -1,  0,
+    -1,  0,  0, +1,
+    +1,  0,  0, -1,
+     0, -1, +1,  0
+};
+
+ISR(PCINT1_vect)
+{
+    uint8_t cur = (PINC >> 4) & 3;
+    uint8_t index = (encoder_state << 2) | cur;
+    encoder_state = cur;
+    int8_t step = encoder_steps[index];
+#if ENCODER_INVERT
+    step = -step;
+#endif
+    encoder_count += step;
+}
+
+static int32_t encoder_count_get(void)
+{
+    int32_t count;
+    cli();
+    count = encoder_count;
+    sei();
+    return count;
+}
+
+static uint16_t rudder_encoder_read(void)
+{
+    int32_t count = encoder_count_get();
+    // 20000 * 62400 still fits in int32.
+    if(count > 20000)
+        count = 20000;
+    if(count < -20000)
+        count = -20000;
+    int32_t raw = 32768L + count * 62400L / ENCODER_COUNTS_FULL_TRAVEL;
+    if(raw < 2048)
+        raw = 2048;
+    if(raw > 64448)
+        raw = 64448;
+    return (uint16_t)raw;
+}
+
+static void encoder_store(void)
+{
+    int32_t count = encoder_count_get();
+    if(count == encoder_saved_count)
+        return;
+    eeprom_update_16(ENCODER_EEPROM_ADDR, (uint16_t)count);
+    eeprom_update_16(ENCODER_EEPROM_ADDR + 2, (uint16_t)((uint32_t)count >> 16));
+    eeprom_update_16(ENCODER_EEPROM_ADDR + 4, ENCODER_EEPROM_MAGIC);
+    encoder_saved_count = count;
+    encoder_save_ticks = 0;
+}
+
+static void rudder_encoder_init(void)
+{
+    uint16_t magic = eeprom_read_16(ENCODER_EEPROM_ADDR + 4);
+    int32_t count = 0;
+    if(magic == ENCODER_EEPROM_MAGIC) {
+        uint16_t lo = eeprom_read_16(ENCODER_EEPROM_ADDR);
+        uint16_t hi = eeprom_read_16(ENCODER_EEPROM_ADDR + 2);
+        count = (int32_t)((uint32_t)lo | ((uint32_t)hi << 16));
+    }
+    cli();
+    encoder_count = count;
+    sei();
+    encoder_saved_count = count;
+
+    // A0-A3 stay analog-only. A4 and A5 need their digital inputs.
+    DIDR0 &= ~(_BV(ADC4D) | _BV(ADC5D));
+    pinMode(A4, INPUT_PULLUP);
+    pinMode(A5, INPUT_PULLUP);
+    encoder_state = (PINC >> 4) & 3;
+    PCMSK1 |= _BV(PCINT12) | _BV(PCINT13);
+    PCIFR = _BV(PCIF1);
+    PCICR |= _BV(PCIE1);
+    rudder_sense = 1;
+}
+
+static void rudder_encoder_poll(void)
+{
+    int32_t count = encoder_count_get();
+    // Ignore a few counts of chatter so a noisy encoder does not wear
+    // out the EEPROM. Disengage and sleep still store every count.
+    if(count - encoder_saved_count < 4 && encoder_saved_count - count < 4) {
+        encoder_save_ticks = 0;
+        return;
+    }
+    // About three seconds at the 50 Hz poll. Direct H-bridge drive uses
+    // naked timer ISRs, and an EEPROM write blocks them for milliseconds.
+    if(encoder_save_ticks < 150) {
+        encoder_save_ticks++;
+        return;
+    }
+    if(pwm_style == 0 && TIMSK1)
+        return;
+    encoder_store();
+}
+
+static void rudder_encoder_wake(void)
+{
+    encoder_state = (PINC >> 4) & 3;
+    PCMSK1 |= _BV(PCINT12) | _BV(PCINT13);
+    PCIFR = _BV(PCIF1);
+    PCICR |= _BV(PCIE1);
+}
+
+#endif
+
+void rudder_feedback_init(void)
+{
+    switch(RUDDER_FEEDBACK) {
+#if RUDDER_FEEDBACK == RUDDER_ENCODER
+    case RUDDER_ENCODER:
+        rudder_encoder_init();
+        break;
+#endif
+    case RUDDER_ANALOG:
+    default:
+        break;
+    }
+}
+
+void rudder_feedback_poll(void)
+{
+    switch(RUDDER_FEEDBACK) {
+#if RUDDER_FEEDBACK == RUDDER_ENCODER
+    case RUDDER_ENCODER:
+        rudder_encoder_poll();
+        break;
+#endif
+    case RUDDER_ANALOG:
+    default:
+        break;
+    }
+}
+
+void rudder_feedback_save(void)
+{
+    switch(RUDDER_FEEDBACK) {
+#if RUDDER_FEEDBACK == RUDDER_ENCODER
+    case RUDDER_ENCODER:
+        encoder_store();
+        break;
+#endif
+    case RUDDER_ANALOG:
+    default:
+        break;
+    }
+}
+
+void rudder_feedback_after_wake(void)
+{
+    switch(RUDDER_FEEDBACK) {
+#if RUDDER_FEEDBACK == RUDDER_ENCODER
+    case RUDDER_ENCODER:
+        rudder_encoder_wake();
+        break;
+#endif
+    case RUDDER_ANALOG:
+    default:
+        break;
+    }
+}
+
+uint8_t rudder_feedback_ready(uint8_t bank, uint16_t min_count)
+{
+    switch(RUDDER_FEEDBACK) {
+#if RUDDER_FEEDBACK == RUDDER_ENCODER
+    case RUDDER_ENCODER:
+        return 1;
+#endif
+    case RUDDER_ANALOG:
+    default:
+        return CountADC(RUDDER, bank) > min_count;
+    }
+}
+
+uint16_t rudder_feedback_read(uint8_t bank)
+{
+    switch(RUDDER_FEEDBACK) {
+#if RUDDER_FEEDBACK == RUDDER_ENCODER
+    case RUDDER_ENCODER:
+        return rudder_encoder_read();
+#endif
+    case RUDDER_ANALOG:
+    default:
+        return rudder_analog_read(bank);
+    }
+}
+
+uint8_t rudder_feedback_lost(uint16_t value)
+{
+    switch(RUDDER_FEEDBACK) {
+    case RUDDER_ENCODER:
+        return 0;
+    case RUDDER_ANALOG:
+    default:
+        return value < 1024 + 1024 || value > 65472 - 1024;
+    }
+}
+
+uint8_t rudder_feedback_found(uint16_t value)
+{
+    switch(RUDDER_FEEDBACK) {
+    case RUDDER_ENCODER:
+        return 1;
+    case RUDDER_ANALOG:
+    default:
+        return value > 1024 + 1536 && value < 65472 - 1536;
+    }
 }
 
 #if 0
@@ -1211,6 +1489,8 @@ void loop()
             if(flags & ENGAGED)
                 update_command(); // update speed changes to slew speed
 
+            rudder_feedback_poll();
+
             if(clutch_start_time)
                 if(--clutch_start_time == 0 && clutch_pwm < 250) {
                     OCR2A = clutch_pwm;
@@ -1236,6 +1516,7 @@ void loop()
         detach();
 
     if(serial_data_timeout > 250 && timeout>32) { // no serial data for 10 seconds, enter power down
+        rudder_feedback_save();
         TCNT0 = 0;
         
         // while sleeping continuously reboots every 8 seconds with watchdog to ensure not stuck
@@ -1255,6 +1536,7 @@ void loop()
         WDTCSR = (1<<WDCE)|(1<<WDE); // watchdog back to 0.25 seconds
         WDTCSR = (1<<WDIE) | (1<<WDP2);
         sei();
+        rudder_feedback_after_wake();
         serial_data_timeout -= 5;
     }
 
@@ -1362,8 +1644,8 @@ void loop()
     service_adc();
 
     const int rudder_react_count = 100/DIV_CLOCK; // 400sps @ DIV_CLOCK=2 ~ approx 0.125 second reaction
-    if(CountADC(RUDDER, 1) > rudder_react_count) {
-        uint16_t v = TakeRudder(1);
+    if(rudder_feedback_ready(1, rudder_react_count)) {
+        uint16_t v = rudder_feedback_read(1);
         if(rudder_sense) {
             // if not positive, then rudder feedback has negative gain (reversed)
             uint8_t pos = rudder_min < rudder_max;
@@ -1378,10 +1660,10 @@ void loop()
                 flags |= MAX_RUDDER_FAULT;
             } else
                 flags &= ~MAX_RUDDER_FAULT;
-            if(v < 1024+1024 || v > 65472 - 1024)
+            if(rudder_feedback_lost(v))
                 rudder_sense = 0;
         } else {
-            if(v > 1024+1536 && v < 65472 - 1536)
+            if(rudder_feedback_found(v))
                 rudder_sense = 1;
             flags &= ~(MIN_RUDDER_FAULT | MAX_RUDDER_FAULT);
         }
@@ -1418,12 +1700,12 @@ void loop()
             serialin-=4; // fix current output rate to input rate
             break;
         case 2: case 5: case 8: case 12: case 15: case 18: case 22: case 25: case 28: case 32: case 35: case 38: case 41:
-            if(CountADC(RUDDER, 0) < 10 || (!rudder_sense && out_sync_pos > 3))
+            if(!rudder_feedback_ready(0, 9) || (!rudder_sense && out_sync_pos > 3))
                 return;
             if(rudder_sense == 0)
                 v = 65535; // indicate invalid rudder measurement
             else
-                v = TakeRudder(0);
+                v = rudder_feedback_read(0);
             code = RUDDER_SENSE_CODE;
             break;
         case 3: case 13: case 23: case 33:
