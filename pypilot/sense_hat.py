@@ -87,11 +87,16 @@ def _i16_le(block):
 
 
 def decode_qmi8658(block):
-    """12-byte accel+gyro sample to g and rad/s, chip axes unchanged."""
+    """12-byte accel+gyro sample to g and rad/s.
+
+    The chip's +Z points up and its rate is right-handed, so +gz is
+    counter-clockwise viewed from above. Compass heading increases
+    clockwise, so the yaw rate is negated.
+    """
     ax, ay, az, gx, gy, gz = _i16_le(block[:12])
     g = 1.0 / ACCEL_LSB_PER_G
     rad = math.radians(1.0 / GYRO_LSB_PER_DPS)
-    return [ax * g, ay * g, az * g], [gx * rad, gy * rad, gz * rad]
+    return [ax * g, ay * g, az * g], [gx * rad, gy * rad, -gz * rad]
 
 
 def decode_ak09918(block):

@@ -45,7 +45,8 @@ def test_decode_qmi8658_scales_and_sign():
     block = struct.pack('<hhhhhh', 0, 0, 16384, 0, 0, -128)
     accel, gyro = sense_hat.decode_qmi8658(block)
     assert accel == pytest.approx([0, 0, 1])
-    assert gyro[2] == pytest.approx(-math.radians(1))
+    # Chip -128 is clockwise about Z-up; heading rate is positive clockwise.
+    assert gyro[2] == pytest.approx(math.radians(1))
 
 
 def test_decode_ak09918_microtesla_and_overflow():

@@ -31,9 +31,19 @@ except ImportError:
     pass
 
 try:
-    import sense_hat
+    # This file sits beside sense_hat.py. A bare import finds the unrelated
+    # Raspberry Pi sense_hat package once system site packages are enabled.
+    from . import sense_hat
 except ImportError:
-    sense_hat = None
+    import importlib.util
+    _sense_hat_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sense_hat.py')
+    _spec = importlib.util.spec_from_file_location('pypilot.sense_hat', _sense_hat_file)
+    if _spec is None or _spec.loader is None:
+        sense_hat = None
+    else:
+        sense_hat = importlib.util.module_from_spec(_spec)
+        sys.modules['pypilot.sense_hat'] = sense_hat
+        _spec.loader.exec_module(sense_hat)
 
 try:
     import RTIMU
